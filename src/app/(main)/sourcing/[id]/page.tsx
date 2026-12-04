@@ -335,6 +335,17 @@ function reasonOf(d: Demand): string {
   if (ordered < d.required_qty) return `발주 부족 (-${d.required_qty - ordered})`;
   return "";
 }
+// 배정이 덜 끝난 품목의 이유. 빈 문자열이면 배정 완료.
+// 제품 매칭 → 거래처 배정 → 필요수량만큼 발주, 셋 다 돼야 완료로 본다.
+function pendingOf(d: Demand): string {
+  if (!d.product) return "매칭 필요";
+  const live = d.sourcing_allocations.filter((a) => a.status !== "unavailable");
+  if (d.sourcing_allocations.length > 0 && live.length === 0) return "재고 없음 · 재배정 필요";
+  if (live.length === 0) return "거래처 배정 필요";
+  const ordered = live.reduce((s, a) => s + a.order_qty, 0);
+  if (ordered < d.required_qty) return `발주 부족 (-${d.required_qty - ordered})`;
+  return "";
+}
 // 정산 금액 기준 수량: 출고 확정 전(주문)이면 발주수량, 확정 후엔 실제 출고수량
 // 거래처에 '발주할' 수량 — 거래처 카드 표시와 발주서 복사에 쓴다.
 // '주문' 상태도 발주는 하는 것이니 전량으로 센다. 장부 기준과 헷갈리면 안 된다.
@@ -405,6 +416,13 @@ export default function SourcingDetailPage() {
   const [orderDate, setOrderDate] = useState("");
   const completingRef = useRef<Set<string>>(new Set());
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
+  const lineTableRef = useRef<HTMLDivElement>(null);
+  const jumpToLine = (id: string) => {
+    setExpandedRows((prev) => new Set(prev).add(id));
+    requestAnimationFrame(() =>
+      document.getElementById(`line-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })
+    );
+  };
   const toggleExpand = (id: string) => {
     setExpandedRows((s) => {
       const n = new Set(s);
@@ -1133,6 +1151,17 @@ export default function SourcingDetailPage() {
     return s ? s.shipping_fee : autoShip(g);
   };
   const jobItems = groups.reduce((s, g) => s + g.subtotal, 0);
+  // 미완료 품목을 위로. 같은 그룹 안에서는 원래 순서(sort_order) 유지.
+  const pendingLines = job.demand_lines
+    .map((d) => ({ d, why: pendingOf(d) }))
+    .filter((x) => x.why);
+  const pendingIds = new Set(pendingLines.map((x) => x.d.id));
+  const sortedLines = [
+    ...job.demand_lines.filter((d) => pendingIds.has(d.id)),
+    ...job.demand_lines.filter((d) => !pendingIds.has(d.id)),
+  ];
+  const lineTotal = job.demand_lines.length;
+  const lineDone = lineTotal - pendingLines.length;
   const jobShip = groups.reduce((s, g) => s + shipOf(g), 0);
 
   return (
@@ -1149,6 +1178,47 @@ export default function SourcingDetailPage() {
             {job.delivery_note && <span>배송 {job.delivery_note}</span>}
           </div>
         </div>
+
+        {lineTotal > 0 && (
+          <div
+            className={`rounded-xl border px-4 py-3 ${
+              pendingLines.length > 0 ? "bg-amber-50 border-amber-200" : "bg-emerald-50 border-emerald-200"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="text-sm font-bold text-gray-900">배정 현황</span>
+              <span className="text-sm text-gray-700">
+                총 <b>{lineTotal}</b>개 중 완료 <b className="text-emerald-700">{lineDone}</b>개 / 미완료{" "}
+                <b className={pendingLines.length > 0 ? "text-amber-700" : "text-gray-500"}>{pendingLines.length}</b>개
+              </span>
+              {pendingLines.length > 0 ? (
+                <button
+                  onClick={() => lineTableRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                  className="ml-auto text-xs text-amber-800 underline hover:text-amber-950"
+                >
+                  품목표로 이동
+                </button>
+              ) : (
+                <span className="ml-auto text-xs text-emerald-700">모든 품목 배정 완료</span>
+              )}
+            </div>
+            {pendingLines.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {pendingLines.map(({ d, why }) => (
+                  <button
+                    key={d.id}
+                    onClick={() => jumpToLine(d.id)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-amber-200 text-xs text-gray-800 hover:bg-amber-100"
+                    title="눌러서 해당 품목으로 이동"
+                  >
+                    <span className="font-medium">{d.raw_name}</span>
+                    <span className="text-[10px] text-amber-700">{why}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 거래처별 주문서 · 정산 — 거래처 가서 그대로 보고 주문 */}
         {groups.length > 0 && (
@@ -1192,7 +1262,7 @@ export default function SourcingDetailPage() {
           </div>
         )}
 
-        <div className="flex items-center justify-between mt-2 mb-2">
+        <div ref={lineTableRef} className="flex items-center justify-between mt-2 mb-2 scroll-mt-4">
           <h2 className="text-sm font-bold text-gray-900">
             병원 주문 vs 실제 출고
             <span className="ml-2 text-xs font-normal text-gray-400">한 줄을 누르면 거래처/단가가 펼쳐집니다</span>
@@ -1265,7 +1335,7 @@ export default function SourcingDetailPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {job.demand_lines.map((d) => {
+              {sortedLines.map((d) => {
                 const secured = d.sourcing_allocations.reduce((a, x) => a + securedOf(x), 0);
                 const ordered = d.sourcing_allocations.reduce((a, x) => a + x.order_qty, 0);
                 const reason = reasonOf(d);
@@ -1286,8 +1356,11 @@ export default function SourcingDetailPage() {
                 return (
                   <Fragment key={d.id}>
                     <tr
+                      id={`line-${d.id}`}
                       onClick={() => toggleExpand(d.id)}
-                      className="cursor-pointer hover:bg-blue-50/40"
+                      className={`cursor-pointer hover:bg-blue-50/40 scroll-mt-4 ${
+                        pendingIds.has(d.id) ? "bg-amber-50/60" : ""
+                      }`}
                     >
                       <td className="px-2 text-center" onClick={(e) => e.stopPropagation()}>
                         <input
