@@ -816,9 +816,11 @@ export default function SourcingDetailPage() {
     // 주문이 붙어 있는 행을 우선(그 주문을 지워야 한다)
     const existing = fresh.find((r) => r.order_id) ?? fresh[0] ?? null;
 
-    // 이전에 생성한 주문이 있으면 먼저 제거(order_items 는 ON DELETE CASCADE)
+    // 이전에 생성한 주문이 있으면 먼저 제거(order_items 는 ON DELETE CASCADE).
+    // 지우기가 실패했는데 그냥 넘어가면 옛 주문이 장부에 남은 채 새 주문이 또 생긴다.
     if (existing?.order_id) {
-      await supabase.from("orders").delete().eq("id", existing.order_id);
+      const { error: dErr } = await supabase.from("orders").delete().eq("id", existing.order_id);
+      if (dErr) throw dErr;
     }
 
     let newOrderId: string | null = null;
@@ -929,28 +931,49 @@ export default function SourcingDetailPage() {
         const { error: iErr } = await supabase
           .from("order_items")
           .insert(lineItems.map((it) => ({ ...it, order_id: newOrderId! })));
-        if (iErr) throw iErr;
+        if (iErr) {
+          // 품목 없이 합계만 든 주문이 장부에 남지 않게 되돌린다
+          await supabase.from("orders").delete().eq("id", newOrderId);
+          throw iErr;
+        }
       }
     }
 
-    if (existing) {
-      const { error } = await supabase
-        .from("sourcing_settlements")
-        .update({ settled: complete, order_id: newOrderId, shipping_fee: fee, updated_at: new Date().toISOString() })
-        .eq("id", existing.id);
-      if (error) throw error;
-    } else {
+    // 올린 게 하나도 없으면(전부 '주문' 상태) 완료로 잠그지 않는다. 잠그면 카드에서 고칠 수가 없다.
+    // 의약품만 있는 발주는 원래 장부에 안 올리므로 완료로 둔다.
+    const settled = complete && (writtenLines > 0 || skippedYakpum > 0);
+    const patch = { settled, order_id: newOrderId, shipping_fee: fee, updated_at: new Date().toISOString() };
+    const saveSettlement = async () => {
+      if (existing) {
+        const { error } = await supabase.from("sourcing_settlements").update(patch).eq("id", existing.id);
+        if (error) throw error;
+        return;
+      }
       const { error } = await supabase.from("sourcing_settlements").insert({
         job_id: id,
         vendor_id: g.vendor_id,
         vendor_label: g.vendor_id ? null : g.vendor_label,
         shipping_fee: fee,
-        settled: complete,
+        settled,
         order_id: newOrderId,
       });
-      if (error) throw error;
+      if (!error) return;
+      // 배송비 칸 저장(blur)이 같은 순간 행을 먼저 만들었으면 그 행을 고친다
+      if (error.code !== "23505") throw error;
+      const again = supabase.from("sourcing_settlements").update(patch).eq("job_id", id);
+      const { error: uErr } = await (g.vendor_id
+        ? again.eq("vendor_id", g.vendor_id)
+        : again.is("vendor_id", null).eq("vendor_label", g.vendor_label ?? ""));
+      if (uErr) throw uErr;
+    };
+    try {
+      await saveSettlement();
+    } catch (e) {
+      // 정산 행에 연결 못 한 주문은 아무도 못 지운다. 장부에 남기지 않는다.
+      if (newOrderId) await supabase.from("orders").delete().eq("id", newOrderId);
+      throw e;
     }
-    return { skipped: skippedYakpum, written: writtenLines };
+    return { skipped: skippedYakpum, written: writtenLines, settled };
   };
 
   // 완료 버튼 핸들러(피드백 + 새로고침 포함).
@@ -965,8 +988,9 @@ export default function SourcingDetailPage() {
       const yak = r.skipped ? ` 의약품 ${r.skipped}건은 장부에 올리지 않았어요.` : "";
       if (!complete) toast.success(`${g.name} 완료를 취소했어요.`);
       // 전부 '주문' 상태면 올릴 게 없다. 올렸다고 하면 안 된다.
-      else if (r.written === 0)
-        toast.error(`${g.name} — 주문 내역에 올릴 게 없어요. 품목 상태를 '출고완료'로 바꾸고 다시 눌러주세요.${yak}`);
+      else if (r.written === 0 && !r.settled)
+        toast.error(`${g.name} — 주문 내역에 올릴 게 없어 완료하지 않았어요. 품목 상태를 '출고완료'로 바꾸고 다시 눌러주세요.`);
+      else if (r.written === 0) toast.success(`${g.name} 완료 — 장부에 올릴 줄은 없어요.${yak}`);
       else toast.success(`${g.name} 완료 — ${r.written}줄 올렸어요.${yak}`);
       fetchJob();
     } catch (e) {
@@ -1005,7 +1029,30 @@ export default function SourcingDetailPage() {
   };
 
   // 출고확인서 분석 결과를 거래처별 할당에 반영(출고수량·단가·상태) + 배송비 정산
-  const applyReconcile = async (g: VendorGroup, rows: ReconcileRow[], shippingFee: number) => {
+  const applyReconcile = async (g: VendorGroup, rawRows: ReconcileRow[], shippingFee: number) => {
+    // 완료 버튼과 같은 잠금을 쓴다. 반영 연타나 카드 완료와 겹치면 주문이 두 건 생긴다.
+    const key = g.vendor_id ?? g.vendor_label ?? "";
+    if (completingRef.current.has(key)) return;
+    completingRef.current.add(key);
+    setCompleting(new Set(completingRef.current));
+    // 명세서에 같은 품목이 두 줄(로트 둘 등)이면 수량을 더한다. 줄마다 덮어쓰면 마지막 줄 수량만 남는다.
+    const merged = new Map<string, ReconcileRow>();
+    const rows: ReconcileRow[] = [];
+    for (const r of rawRows) {
+      if (!r.demand_line_id) {
+        rows.push(r);
+        continue;
+      }
+      const prev = merged.get(r.demand_line_id);
+      if (!prev) {
+        const copy = { ...r };
+        merged.set(r.demand_line_id, copy);
+        rows.push(copy);
+      } else {
+        prev.qty = (Number(prev.qty) || 0) + (Number(r.qty) || 0);
+        if (prev.unit_price == null) prev.unit_price = r.unit_price;
+      }
+    }
     try {
       for (const r of rows) {
         if (!r.demand_line_id) continue;
@@ -1039,7 +1086,7 @@ export default function SourcingDetailPage() {
         }
       }
       // 출고확인서 반영 = 이 거래처 완료 → 주문 내역(orders/order_items)에 누적
-      await writeVendorOrder(g, true, shippingFee);
+      const res = await writeVendorOrder(g, true, shippingFee);
 
       // 명세서에서 EDI/박스 정보가 잡혔으면 품목마스터의 빈 칸만 자동 채움(덮어쓰지 않음)
       const enriched = rows.filter((r) => r.product_id && (r.edi_code || r.pack_size != null || r.pack_unit));
@@ -1069,11 +1116,17 @@ export default function SourcingDetailPage() {
         if (filled > 0) toast.info(`품목마스터 ${filled}건 자동 보완(EDI·박스수량).`);
       }
 
-      toast.success("출고확인서를 반영하고 주문 내역에 올렸습니다.");
+      const yak = res.skipped ? ` 의약품 ${res.skipped}건은 장부에 올리지 않았어요.` : "";
+      if (res.written > 0) toast.success(`출고확인서를 반영하고 주문 내역에 ${res.written}줄 올렸습니다.${yak}`);
+      else if (res.settled) toast.success(`출고확인서를 반영했어요. 장부에 올릴 줄은 없어요.${yak}`);
+      else toast.error("출고확인서는 반영했지만 출고된 품목이 없어 주문 내역에 올리지 않았어요.");
       setReconcileFor(null);
       fetchJob();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "반영 중 오류");
+    } finally {
+      completingRef.current.delete(key);
+      setCompleting(new Set(completingRef.current));
     }
   };
 
@@ -1246,7 +1299,7 @@ export default function SourcingDetailPage() {
                   settlement={settlementOf(g)}
                   autoFee={autoShip(g)}
                   onSaveShip={(fee) => upsertSettlement(g, { shipping_fee: fee })}
-                  onComplete={(v) => toggleComplete(g, v, shipOf(g))}
+                  onComplete={(v, fee) => toggleComplete(g, v, fee ?? shipOf(g))}
                   onMarkAllShipped={() => markAllShipped(g)}
                   onItemStatus={setAllocStatus}
                   busy={completing.has(g.vendor_id ?? g.vendor_label ?? "")}
@@ -1531,6 +1584,7 @@ export default function SourcingDetailPage() {
           initialFee={shipOf(reconcileFor)}
           onClose={() => setReconcileFor(null)}
           onApply={(rows, fee) => applyReconcile(reconcileFor, rows, fee)}
+          busy={completing.has(reconcileFor.vendor_id ?? reconcileFor.vendor_label ?? "")}
         />
       )}
     </>
@@ -1818,7 +1872,7 @@ function VendorOrderCard({
   settlement: Settlement | undefined;
   autoFee: number;
   onSaveShip: (fee: number) => void;
-  onComplete: (v: boolean) => void;
+  onComplete: (v: boolean, fee?: number) => void;
   onMarkAllShipped: () => void;
   onItemStatus: (allocId: string, status: string) => void;
   busy: boolean;
@@ -1967,7 +2021,7 @@ function VendorOrderCard({
             </button>
           ) : (
             <button
-              onClick={() => onComplete(true)}
+              onClick={() => onComplete(true, Number(fee) || 0)}
               disabled={busy}
               className="flex items-center gap-1 px-3 py-1 rounded-md text-xs font-medium bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"
               title="이 거래처 발주를 완료하고 주문 내역에 올립니다"
@@ -1988,6 +2042,7 @@ function ReconcileModal({
   initialFee,
   onClose,
   onApply,
+  busy,
 }: {
   jobId: string;
   group: VendorGroup;
@@ -1995,6 +2050,7 @@ function ReconcileModal({
   initialFee: number;
   onClose: () => void;
   onApply: (rows: ReconcileRow[], fee: number) => void;
+  busy?: boolean;
 }) {
   const toast = useToast();
   const [text, setText] = useState("");
@@ -2215,8 +2271,12 @@ function ReconcileModal({
             취소
           </button>
           {rows && (
-            <button onClick={() => onApply(rows, fee)} className="px-4 py-2 bg-gray-900 text-white rounded-lg text-sm font-medium hover:bg-gray-800">
-              반영
+            <button
+              onClick={() => onApply(rows, fee)}
+              disabled={busy}
+              className="px-4 py-2 bg-gray-900 text-white rounded-lg text-sm font-medium hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {busy ? "반영 중…" : "반영"}
             </button>
           )}
         </div>
