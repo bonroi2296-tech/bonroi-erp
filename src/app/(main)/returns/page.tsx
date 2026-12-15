@@ -5,7 +5,7 @@ import TopBar from "@/components/TopBar";
 import { useToast } from "@/components/Toast";
 import { supabase } from "@/lib/supabase";
 import type { TablesInsert } from "@/lib/database.types";
-import { Plus, Search, X } from "lucide-react";
+import { Pencil, Plus, Search, Trash2, X } from "lucide-react";
 
 interface Return {
   id: string;
@@ -66,6 +66,24 @@ interface SummaryStats {
 
 const today = () => new Date().toISOString().slice(0, 10);
 
+// created_at 은 정오(KST)로 넣으므로 KST 기준 날짜로 되돌린다.
+const kstDate = (iso: string) =>
+  new Date(iso).toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" });
+
+const ORDER_ITEM_SELECT = `id, product_id, quantity, purchase_price, supply_price, raw_product_name, edi_code,
+  order_ref:orders(id, order_date, category, vendor_name, branch_id, branch_ref:branches(name)),
+  product:products(name, spec)`;
+
+const emptyForm = () => ({
+  return_date: today(),
+  return_type: "hospital_request" as "hospital_request" | "our_mistake",
+  reason: "",
+  quantity: 1,
+  return_cost: 0,
+  charge_cost: true,
+  notes: "",
+});
+
 const statusColors: Record<string, string> = {
   pending: "bg-yellow-100 text-yellow-700",
   processing: "bg-blue-100 text-blue-700",
@@ -95,25 +113,46 @@ export default function ReturnsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedOrderItem, setSelectedOrderItem] = useState<OrderItem | null>(null);
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
+  const [editing, setEditing] = useState<Return | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  // Form state
-  const [formData, setFormData] = useState({
-    return_date: today(),
-    return_type: "hospital_request" as "hospital_request" | "our_mistake",
-    reason: "",
-    quantity: 1,
-    return_cost: 0,
-    charge_cost: true,
-    notes: "",
-  });
+  const [formData, setFormData] = useState(emptyForm());
 
-  // Update charge_cost default when return_type changes
-  useEffect(() => {
-    setFormData((prev) => ({
-      ...prev,
-      charge_cost: prev.return_type === "hospital_request",
-    }));
-  }, [formData.return_type]);
+  function setReturnType(t: "hospital_request" | "our_mistake") {
+    setFormData((prev) => ({ ...prev, return_type: t, charge_cost: t === "hospital_request" }));
+  }
+
+  function closeModal() {
+    setShowModal(false);
+    setEditing(null);
+    setSelectedOrderItem(null);
+    setSearchQuery("");
+    setFormData(emptyForm());
+  }
+
+  async function openEdit(r: Return) {
+    const { data, error } = await supabase
+      .from("order_items")
+      .select(ORDER_ITEM_SELECT)
+      .eq("id", r.order_item_id)
+      .maybeSingle();
+    if (error || !data) {
+      toast.error("원래 주문 품목을 못 찾았어요" + (error ? ": " + error.message : ""));
+      return;
+    }
+    setSelectedOrderItem(data as unknown as OrderItem);
+    setEditing(r);
+    setFormData({
+      return_date: r.created_at ? kstDate(r.created_at) : today(),
+      return_type: r.return_type,
+      reason: r.reason || "",
+      quantity: r.quantity,
+      return_cost: r.return_cost || 0,
+      charge_cost: r.charge_cost,
+      notes: r.notes || "",
+    });
+    setShowModal(true);
+  }
 
   useEffect(() => {
     fetchReturns();
@@ -161,11 +200,7 @@ export default function ReturnsPage() {
   async function fetchOrderItems(q = "") {
     let query = supabase
       .from("order_items")
-      .select(
-        `id, product_id, quantity, purchase_price, supply_price, raw_product_name, edi_code,
-        order_ref:orders(id, order_date, category, vendor_name, branch_id, branch_ref:branches(name)),
-        product:products(name, spec)`
-      )
+      .select(ORDER_ITEM_SELECT)
       // 이미 반품된 줄(마이너스)을 또 고르면 "반품 반품" 이 생긴다. 판매 줄만 고르게 한다.
       .gt("quantity", 0);
 
@@ -262,6 +297,32 @@ export default function ReturnsPage() {
     return null;
   }
 
+  // 반품과 장부 주문 사이에 연결 컬럼이 없어서, 등록할 때 쓴 값(지점·날짜·"품목 반품"·마이너스 수량)으로 찾는다.
+  // 반품 줄/반품배송비만 든 주문일 때만 반품 장부로 본다(일반 주문을 지우면 안 된다).
+  async function findLedgerOrderId(item: OrderItem, r: Return): Promise<string | null> {
+    const branchId = item.order_ref?.branch_id;
+    if (!branchId || !r.created_at) return null;
+    const name = `${item.raw_product_name || item.product?.name || "품목"} 반품`;
+    const { data } = await supabase
+      .from("order_items")
+      .select("order_id, orders!inner(branch_id, order_date)")
+      .eq("raw_product_name", name)
+      .eq("quantity", -r.quantity)
+      .eq("orders.branch_id", branchId)
+      .eq("orders.order_date", kstDate(r.created_at));
+    for (const row of (data as { order_id: string }[] | null) ?? []) {
+      const { data: lines } = await supabase
+        .from("order_items")
+        .select("raw_product_name")
+        .eq("order_id", row.order_id);
+      const onlyReturn = (lines ?? []).every(
+        (l) => l.raw_product_name === name || l.raw_product_name === "반품배송비"
+      );
+      if (onlyReturn) return row.order_id;
+    }
+    return null;
+  }
+
   async function nextOrderNumber(): Promise<string> {
     const { data, error } = await supabase.rpc("next_order_number");
     if (!error && typeof data === "string") return data;
@@ -273,6 +334,87 @@ export default function ReturnsPage() {
     const m = maxOrder?.[0]?.order_number?.match(/ORD-\d{4}-(\d+)/);
     const n = m ? parseInt(m[1]) : 0;
     return `ORD-${new Date().getFullYear()}-${String(n + 1).padStart(4, "0")}`;
+  }
+
+  async function handleUpdateReturn() {
+    if (!editing || !selectedOrderItem) return;
+    if (!formData.return_date) {
+      toast.error("반품일을 넣어주세요");
+      return;
+    }
+    if (formData.quantity <= 0 || !formData.reason) {
+      toast.error("필수 항목을 입력해주세요");
+      return;
+    }
+    setSaving(true);
+    try {
+      const ledgerChanged =
+        kstDate(editing.created_at) !== formData.return_date ||
+        editing.quantity !== formData.quantity ||
+        (editing.return_cost || 0) !== formData.return_cost ||
+        editing.charge_cost !== formData.charge_cost;
+      const ledgerId = ledgerChanged ? await findLedgerOrderId(selectedOrderItem, editing) : null;
+
+      const { error } = await supabase
+        .from("returns")
+        .update({
+          return_type: formData.return_type,
+          reason: formData.reason,
+          quantity: formData.quantity,
+          return_cost: formData.return_cost,
+          charge_cost: formData.charge_cost,
+          notes: formData.notes,
+          created_at: `${formData.return_date}T12:00:00+09:00`,
+        })
+        .eq("id", editing.id);
+      if (error) {
+        toast.error("반품 수정 실패: " + error.message);
+        return;
+      }
+
+      if (!ledgerChanged) {
+        toast.success("반품을 수정했어요.");
+      } else if (!ledgerId) {
+        toast.info("반품은 수정했어요. 주문 내역의 반품 줄은 못 찾아서 그대로예요. 주문 내역에서 직접 고쳐주세요.");
+      } else {
+        const { error: delError } = await supabase.from("orders").delete().eq("id", ledgerId);
+        if (delError) {
+          toast.error("반품은 수정했는데 주문 내역 갱신에 실패했어요: " + delError.message);
+        } else {
+          const ledgerError = await writeReturnToLedger(selectedOrderItem, formData);
+          if (ledgerError) toast.error("반품은 수정했는데 주문 내역 다시 쓰기에 실패했어요: " + ledgerError);
+          else toast.success("반품을 수정하고 주문 내역도 같이 고쳤어요.");
+        }
+      }
+      closeModal();
+      fetchReturns();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteReturn(r: Return) {
+    if (!window.confirm("이 반품을 삭제할까요? 주문 내역의 반품(마이너스) 줄도 같이 지워요.")) return;
+    const { data: item } = await supabase
+      .from("order_items")
+      .select(ORDER_ITEM_SELECT)
+      .eq("id", r.order_item_id)
+      .maybeSingle();
+    const ledgerId = item ? await findLedgerOrderId(item as unknown as OrderItem, r) : null;
+
+    const { error } = await supabase.from("returns").delete().eq("id", r.id);
+    if (error) {
+      toast.error("반품 삭제 실패: " + error.message);
+      return;
+    }
+    if (ledgerId) {
+      const { error: delError } = await supabase.from("orders").delete().eq("id", ledgerId);
+      if (delError) toast.error("반품은 지웠는데 주문 내역 줄 삭제에 실패했어요: " + delError.message);
+      else toast.success("반품과 주문 내역의 반품 줄을 지웠어요.");
+    } else {
+      toast.info("반품은 지웠어요. 주문 내역의 반품 줄은 못 찾아서 그대로예요.");
+    }
+    fetchReturns();
   }
 
   async function handleCreateReturn() {
@@ -317,19 +459,7 @@ export default function ReturnsPage() {
       toast.success("반품을 등록하고 주문 내역에 마이너스로 반영했어요.");
     }
 
-    // Reset form
-    setShowModal(false);
-    setSelectedOrderItem(null);
-    setFormData({
-      return_date: today(),
-      return_type: "hospital_request",
-      reason: "",
-      quantity: 1,
-      return_cost: 0,
-      charge_cost: true,
-      notes: "",
-    });
-
+    closeModal();
     fetchReturns();
   }
 
@@ -391,13 +521,9 @@ export default function ReturnsPage() {
           <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
             <div className="bg-white rounded-xl shadow-lg max-w-2xl w-full max-h-[90vh] overflow-y-auto">
               <div className="sticky top-0 bg-white border-b border-gray-200 p-6 flex items-center justify-between">
-                <h2 className="text-lg font-bold text-gray-900">반품 등록</h2>
+                <h2 className="text-lg font-bold text-gray-900">{editing ? "반품 수정" : "반품 등록"}</h2>
                 <button
-                  onClick={() => {
-                    setShowModal(false);
-                    setSelectedOrderItem(null);
-                    setSearchQuery("");
-                  }}
+                  onClick={closeModal}
                   className="text-gray-400 hover:text-gray-600"
                 >
                   <X className="w-5 h-5" />
@@ -408,8 +534,9 @@ export default function ReturnsPage() {
                 {/* Order Item Search */}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2">
-                    주문 항목 검색/선택 *
+                    {editing ? "주문 항목 (수정 불가 · 바꾸려면 삭제 후 다시 등록)" : "주문 항목 검색/선택 *"}
                   </label>
+                  {!editing && (
                   <div className="relative">
                     <div className="relative">
                       <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
@@ -448,11 +575,12 @@ export default function ReturnsPage() {
                       </div>
                     )}
                   </div>
+                  )}
 
                   {selectedOrderItem && (
                     <div className="mt-2 p-3 bg-blue-50 border border-blue-200 rounded-lg">
                       <p className="text-sm font-medium text-gray-900">
-                        {selectedOrderItem.product?.name}
+                        {selectedOrderItem.raw_product_name || selectedOrderItem.product?.name}
                       </p>
                       <p className="text-xs text-gray-600">
                         {selectedOrderItem.product?.spec} | {selectedOrderItem.order_ref?.order_date}{" "}
@@ -487,12 +615,7 @@ export default function ReturnsPage() {
                         name="return_type"
                         value="hospital_request"
                         checked={formData.return_type === "hospital_request"}
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            return_type: e.target.value as "hospital_request",
-                          })
-                        }
+                        onChange={() => setReturnType("hospital_request")}
                         className="w-4 h-4 text-blue-600"
                       />
                       <span className="text-sm text-gray-700">병원 요청 (단순 반품)</span>
@@ -503,12 +626,7 @@ export default function ReturnsPage() {
                         name="return_type"
                         value="our_mistake"
                         checked={formData.return_type === "our_mistake"}
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            return_type: e.target.value as "our_mistake",
-                          })
-                        }
+                        onChange={() => setReturnType("our_mistake")}
                         className="w-4 h-4 text-red-600"
                       />
                       <span className="text-sm text-gray-700">본로이 과실 (잘못 주문)</span>
@@ -596,20 +714,17 @@ export default function ReturnsPage() {
                 {/* Buttons */}
                 <div className="flex gap-3 justify-end pt-4">
                   <button
-                    onClick={() => {
-                      setShowModal(false);
-                      setSelectedOrderItem(null);
-                      setSearchQuery("");
-                    }}
+                    onClick={closeModal}
                     className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50"
                   >
                     취소
                   </button>
                   <button
-                    onClick={handleCreateReturn}
-                    className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+                    onClick={editing ? handleUpdateReturn : handleCreateReturn}
+                    disabled={saving}
+                    className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
                   >
-                    등록
+                    {editing ? (saving ? "저장 중..." : "수정 저장") : "등록"}
                   </button>
                 </div>
               </div>
@@ -699,9 +814,20 @@ export default function ReturnsPage() {
                         </select>
                       </td>
                       <td className="px-4 md:px-5 py-2.5 md:py-3 text-center">
-                        <button className="text-blue-600 hover:text-blue-700 text-xs font-medium">
-                          상세보기
-                        </button>
+                        <div className="flex items-center justify-center gap-3">
+                          <button
+                            onClick={() => openEdit(returnItem)}
+                            className="flex items-center gap-1 text-blue-600 hover:text-blue-700 text-xs font-medium"
+                          >
+                            <Pencil className="w-3.5 h-3.5" /> 수정
+                          </button>
+                          <button
+                            onClick={() => handleDeleteReturn(returnItem)}
+                            className="flex items-center gap-1 text-red-500 hover:text-red-600 text-xs font-medium"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> 삭제
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
